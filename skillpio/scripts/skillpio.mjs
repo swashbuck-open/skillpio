@@ -26,7 +26,7 @@
 //   node pipeline/skillpio.mjs repeats <skill>                     (facts stated in more than one place)
 // Steps can also be run alone: probe | assess | report.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -36,6 +36,13 @@ import { fileURLToPath } from "node:url";
 const TARGET = process.env.SKILLPIO_TARGET || "claude-sonnet-5-5";
 const ASSESSOR = process.env.SKILLPIO_ASSESSOR || "claude-opus-5-5";
 const CONCURRENCY = Number(process.env.SKILLPIO_CONCURRENCY || 6);
+// Effort is part of the test setup: the same model at another effort is a different system. It is always passed
+// explicitly (default "high", what Claude Code sends when none is given) and recorded with every answer.
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT = { target: process.env.SKILLPIO_TARGET_EFFORT || "high", assessor: process.env.SKILLPIO_ASSESSOR_EFFORT || "high" };
+for (const [role, e] of Object.entries(EFFORT)) if (!EFFORTS.includes(e)) {
+  console.error(`SKILLPIO_${role.toUpperCase()}_EFFORT must be one of ${EFFORTS.join(", ")} (got "${e}")`); process.exit(1);
+}
 
 const [cmd, skill, ...rest] = process.argv.slice(2);
 const opt = Object.fromEntries(
@@ -76,13 +83,20 @@ async function check(p, answer) {
 // `result` holds only the last message. So raise the budget (CLAUDE_CODE_MAX_OUTPUT_TOKENS, overridable) and read
 // the stream, stitching every assistant text block in order.
 process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ||= "64000";
+// The claude CLI to run. On Windows it is claude.exe from the native installer; an npm install only gives a claude.cmd
+// wrapper, which Node can't start directly, so point SKILLPIO_CLAUDE_BIN at the full path of claude.exe if needed.
+const CLAUDE_BIN = process.env.SKILLPIO_CLAUDE_BIN || (process.platform === "win32" ? "claude.exe" : "claude");
 function claude(args, { cwd, input } = {}) {
   // The prompt goes in on stdin: variadic flags like --tools would otherwise swallow it.
   return new Promise((resolve, reject) => {
-    const p = spawn("claude", ["-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose", ...args], {
+    const p = spawn(CLAUDE_BIN, ["-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose", ...args], {
       cwd: cwd || os.tmpdir(),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    p.on("error", (e) => reject(new Error(e.code === "ENOENT"
+      ? `can't start ${CLAUDE_BIN}: install Claude Code and log in, or set SKILLPIO_CLAUDE_BIN to the full path of the claude CLI`
+      : `can't start ${CLAUDE_BIN}: ${e.message}`)));
+    p.stdin.on("error", () => {});
     p.stdin.end(input);
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d));
@@ -93,7 +107,8 @@ function claude(args, { cwd, input } = {}) {
       if (!j) return reject(new Error(`claude exited ${code}: ${err.slice(0, 500)} ${out.slice(-500)}`));
       if (j.is_error) return reject(new Error(j.result || "claude error"));
       const text = events.filter((e) => e.type === "assistant").flatMap((e) => e.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
-      resolve({ ...j, result: text || j.result, resumed: events.filter((e) => e.type === "user").length });
+      const served = events.find((e) => e.type === "system" && e.model)?.model || Object.keys(j.modelUsage || {})[0] || null;
+      resolve({ ...j, result: text || j.result, served_model: served, resumed: events.filter((e) => e.type === "user").length });
     });
   });
 }
@@ -108,7 +123,10 @@ const roleName = (role) => CMD[role] ? `\`${CMD[role]}\`` : role === "target" ? 
 
 function shellCmd(cmd, input) {
   return new Promise((resolve, reject) => {
-    const p = spawn("sh", ["-c", cmd], { cwd: os.tmpdir(), stdio: ["pipe", "pipe", "pipe"] });
+    // shell: true runs the command with /bin/sh on Mac and Linux and cmd.exe on Windows.
+    const p = spawn(cmd, { shell: true, cwd: os.tmpdir(), stdio: ["pipe", "pipe", "pipe"] });
+    p.on("error", (e) => reject(new Error(`can't start ${cmd}: ${e.message}`)));
+    p.stdin.on("error", () => {});
     p.stdin.end(input);
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d));
@@ -138,6 +156,31 @@ function firstJson(text, schema) {
   return ok.at(-1);
 }
 
+// The full test setup for a role: everything besides the prompt that can change the answer. Stored with every answer,
+// and shown in reports, compare and SCOPE.md, so a result always says what it was measured on.
+let claudeVersion;
+function setupFor(role, { system = "", tools = "", extra = [] } = {}) {
+  if (CMD[role]) return { harness: `custom command: ${CMD[role]}`, model: `set by the command`, effort: `set by the command`,
+    system_prompt: system ? "placed at the top of the prompt" : "none", tools: "none (plain text in, text out)", platform: process.platform };
+  if (claudeVersion === undefined) {
+    try { claudeVersion = spawnSync(CLAUDE_BIN, ["--version"], { encoding: "utf8" }).stdout.trim() || "unknown"; } catch { claudeVersion = "unknown"; }
+  }
+  const projectSettings = extra.includes("--setting-sources");
+  return {
+    harness: `claude CLI ${claudeVersion}, headless (-p)`,
+    model: role === "target" ? TARGET : ASSESSOR,
+    effort: EFFORT[role],
+    thinking: "Claude Code default (adaptive)",
+    max_output_tokens: process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+    system_prompt: projectSettings ? "Claude Code default; skill found through project settings" : system ? "appended to Claude Code's default" : "Claude Code default",
+    customizations: projectSettings ? "project settings only" : "none (--safe-mode)",
+    tools: (extra.includes("--tools") ? extra[extra.indexOf("--tools") + 1] : tools) || "none",
+    fallback_model: "none",
+    platform: process.platform,
+  };
+}
+const setupLine = (u) => u ? `${u.model} · effort ${u.effort} · ${u.harness}` : "not recorded";
+
 // ask(role, prompt, {system, schema, tools}) -> {text, data, cost, turns}
 async function ask(role, prompt, { system = "", schema, tools = "", allowed, cwd, extra = [] } = {}) {
   if (CMD[role]) {
@@ -145,14 +188,14 @@ async function ask(role, prompt, { system = "", schema, tools = "", allowed, cwd
     const text = await shellCmd(CMD[role], input);
     return { text, data: schema ? firstJson(text, schema) : undefined, cost: null, turns: 1 };
   }
-  const args = ["--model", role === "target" ? TARGET : ASSESSOR, ...extra];
+  const args = ["--model", role === "target" ? TARGET : ASSESSOR, "--effort", EFFORT[role], ...extra];
   if (!extra.includes("--setting-sources")) args.push("--safe-mode", "--tools", tools);
   if (allowed) args.push("--allowedTools", allowed);
   if (system) args.push("--append-system-prompt", system);
   if (schema) args.push("--json-schema", JSON.stringify(schema));
   const t0 = Date.now();
   const j = await claude(args, { cwd, input: prompt });
-  return { text: j.result, data: schema ? (j.structured_output || firstJson(j.result, schema)) : undefined, cost: j.total_cost_usd, turns: j.num_turns, seconds: (Date.now() - t0) / 1000 };
+  return { text: j.result, data: schema ? (j.structured_output || firstJson(j.result, schema)) : undefined, cost: j.total_cost_usd, turns: j.num_turns, seconds: (Date.now() - t0) / 1000, served_model: j.served_model };
 }
 
 async function pool(items, fn, n = CONCURRENCY) {
@@ -213,7 +256,7 @@ async function probe() {
     // Skill and Read are the only tools available, so any extra turn means it loaded the skill.
     const usedSkill = j.turns > 1;
     fs.writeFileSync(path.join(phaseDir, `${p.id}_r${r}.json`), JSON.stringify({
-      probe: p.id, run: r, model: CMD.target || TARGET, phase, prompt: p.prompt, answer: j.text,
+      probe: p.id, run: r, model: CMD.target || TARGET, served_model: j.served_model, setup: setupFor("target", { system, tools, extra }), phase, prompt: p.prompt, answer: j.text,
       num_turns: j.turns, used_skill: phase === "verify-triggered" ? usedSkill : undefined,
       cost: j.cost, seconds: j.seconds, check: await check(p, j.text),
     }, null, 2));
@@ -351,7 +394,7 @@ function report() {
   const context = s.hasDecision ? s.factRows.filter((f) => !f.decision && f.err !== null) : [];
   const untested = s.factRows.filter((f) => f.err === null);
   const pct = (x) => `${Math.round(x * 100)}%`;
-  let md = `# ${skill} — ${phase}\n\nTarget: ${TARGET} · Assessor: ${ASSESSOR} · ${s.as.length} graded answers · mean score **${s.meanScore.toFixed(1)}/10**\n`;
+  let md = `# ${skill} — ${phase}\n\nTarget: ${setupLine(phaseSetup(phase))} · Assessor: ${ASSESSOR} (effort ${EFFORT.assessor}) · ${s.as.length} graded answers · mean score **${s.meanScore.toFixed(1)}/10**\n`;
   if (s.hasDecision) md += `\n**Decision-fact error: ${pct(s.decisionErr)}** over ${s.decisionN} verdicts on the ${scored.length} facts that change what the user does. Context facts are listed at the end and not scored.\n`;
   if (s.triggerRate !== undefined) md += `\nSkill triggered on its own in **${pct(s.triggerRate)}** of runs.\n`;
   md += `\n## Score variance per probe\n\n| probe | runs | mean | sd | min–max |\n|---|---|---|---|---|\n`;
@@ -380,6 +423,8 @@ function compare() {
   md += phases.map((p) => `| ${p} | ${S[p].as.length} | ${hasD ? `**${pct(S[p].decisionErr)}** (n=${S[p].decisionN}) | ` : ""}${S[p].meanScore.toFixed(1)} ± ${ci(p).toFixed(1)} | ${pct(S[p].triggerRate)} |`).join("\n");
   if (hasD) md += `\n\nDecision-fact error: the error rate over the facts that change what the user does (facts.json \`decision: true\`). That is the number that matters; the mean score counts every fact equally.`;
   md += `\n\nScores that overlap within their intervals are not reliably different. Use more --runs to tell them apart.`;
+  const setups = ["baseline", "verify-injected", "verify-triggered"].map((p) => [p, phaseSetup(p)]).filter(([, u]) => u);
+  if (setups.length) md += `\n\n**Setup** (model, effort, harness the answers were made with):\n\n${setups.map(([p, u]) => `- ${p}: ${setupLine(u)}`).join("\n")}` + setupWarning(setups.map(([p]) => p));
   md += `\n\n## Error rate per fact\n\n| fact | importance | ${phases.join(" | ")} |\n|---|---|${phases.map(() => "---").join("|")}|\n`;
   const ordered = hasD ? [...facts.filter((f) => f.decision), ...facts.filter((f) => !f.decision)] : facts;
   md += ordered.map((f) => `| ${f.id}${hasD ? (f.decision ? " (decision)" : " (context)") : ""} | ${f.importance} | ${phases.map((p) => pct(S[p].factRows.find((r) => r.id === f.id).err)).join(" | ")} |`).join("\n");
@@ -402,6 +447,24 @@ function fisherWorse(bad0, n0, bad1, n1) {
 // The ship rule, checked by code: no scored fact may get worse with the skill. A fact is "worse" when its rise is
 // unlikely to be chance (p < 0.05), and "maybe worse" when it rose by 15 points or more but there are too few answers
 // to tell; those need more runs. Writes the verdict into loop.json so the record can't disagree with the numbers.
+// The setup the answers of a phase were measured with; "mixed" if they differ, null if none recorded (older runs).
+function phaseSetup(ph) {
+  const d = path.join(dir, "runs", ph);
+  if (!fs.existsSync(d)) return null;
+  const seen = new Map();
+  for (const f of fs.readdirSync(d).filter((x) => x.endsWith(".json"))) {
+    let u; try { u = JSON.parse(fs.readFileSync(path.join(d, f), "utf8")).setup; } catch { continue; }
+    if (u) seen.set(JSON.stringify([u.model, u.effort, u.harness]), u);
+  }
+  if (!seen.size) return null;
+  return seen.size === 1 ? [...seen.values()][0] : { model: "mixed", effort: "mixed", harness: `${seen.size} different setups` };
+}
+function setupWarning(phases) {
+  const list = phases.map((p) => [p, phaseSetup(p)]).filter(([, u]) => u);
+  const keys = new Set(list.map(([, u]) => JSON.stringify([u.model, u.effort, u.harness])));
+  if (keys.size <= 1 && !list.some(([, u]) => u.model === "mixed")) return "";
+  return `\n\n**Setup differs between phases, so the comparison is not like for like:**\n\n${list.map(([p, u]) => `- ${p}: ${setupLine(u)}`).join("\n")}\n`;
+}
 function regressionGate(S, hasD) {
   const before = S.baseline;
   const afters = Object.keys(S).filter((p) => p !== "baseline");
@@ -483,7 +546,7 @@ async function checkFacts() {
       if (fs.existsSync(use) && fs.statSync(use).size > 2000) { local = true; src = `${use} (a saved copy of ${f.source})`; }
     }
     const tool = local ? "Read" : "WebFetch";
-    const j = await claude(["--model", ASSESSOR, "--safe-mode", "--tools", tool, "--allowedTools", tool,
+    const j = await claude(["--model", ASSESSOR, "--effort", EFFORT.assessor, "--safe-mode", "--tools", tool, "--allowedTools", tool,
       "--json-schema", JSON.stringify(CHECK_SCHEMA)], { cwd: process.cwd(), input:
 `Open this source and decide whether it supports the fact exactly as written. Version numbers, defaults and names must match.
 Source: ${src}
@@ -903,7 +966,7 @@ async function optimize() {
       const af = path.join(d, `${p.id}_r${r}.json`);
       if (!fs.existsSync(af)) {
         const j = await ask("target", p.prompt, { system });
-        fs.writeFileSync(af, JSON.stringify({ probe: p.id, run: r, model: CMD.target || TARGET, phase: "optimize", prompt: p.prompt, answer: j.text, cost: j.cost, check: await check(p, j.text) }, null, 2));
+        fs.writeFileSync(af, JSON.stringify({ probe: p.id, run: r, model: CMD.target || TARGET, served_model: j.served_model, setup: setupFor("target", { system }), phase: "optimize", prompt: p.prompt, answer: j.text, cost: j.cost, check: await check(p, j.text) }, null, 2));
       }
       const rec = JSON.parse(fs.readFileSync(af, "utf8"));
       const g = await ask("assessor", assessPrompt(rec), { schema: ASSESS_SCHEMA });
@@ -1110,7 +1173,10 @@ async function scope() {
   let md = `# ${fm.name || skill}: scope\n\n*Generated by \`skillpio.mjs scope\` on ${new Date().toISOString().slice(0, 10)} from this folder's test data. Not loaded by the model.*\n\n`;
   md += `${fm.description || ""}\n\n`;
   md += `| | |\n|---|---|\n| Kind | **${kind}**${kind === "task" ? " (does work; answers checked by `validate.mjs`)" : kind === "knowledge" ? " (gives advice; answers graded fact by fact)" : ""} |\n`;
-  md += `| Tested with | ${opt.target || loop.target || "model not recorded in loop.json"} |\n`;
+  const su = phaseSetup(opt.with || "verify-injected") || phaseSetup(opt.without || "baseline");
+  md += `| Tested with | ${opt.target || su?.model || loop.target || "model not recorded"} |\n`;
+  md += `| Effort | ${su?.effort || "not recorded (answers made before Skillpio recorded it)"} |\n`;
+  if (su) md += `| Harness | ${su.harness}${su.thinking ? `; thinking ${su.thinking}` : ""} |\n| System prompt | ${su.system_prompt}${su.customizations ? `; customizations: ${su.customizations}` : ""} |\n| Tools | ${su.tools} |\n`;
   if (asOf) md += `| As of | ${asOf.trim()} |\n`;
   md += `| Version | iteration ${last.n ?? "?"}, ${words} words${last.frozen_sha256 ? `, sha256 ${last.frozen_sha256.slice(0, 12)}…` : ""} |\n`;
   const notes = path.join(dir, "scope-notes.md");

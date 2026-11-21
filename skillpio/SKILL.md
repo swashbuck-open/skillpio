@@ -24,6 +24,10 @@ makes a long-lived token once with `claude setup-token` and exports it as `CLAUD
 Never print the token. Models default to
 `claude-sonnet-5-5` as the target and `claude-opus-5-5` as the assessor; override with `SKILLPIO_TARGET` and
 `SKILLPIO_ASSESSOR`. The target should be the model that will use the skill: skills are model-specific.
+**Effort is part of the setup too:** `SKILLPIO_TARGET_EFFORT` and `SKILLPIO_ASSESSOR_EFFORT` (low, medium, high, xhigh,
+max; default high) are always passed explicitly. Test at the effort the skill will be used at. Every answer file records
+the full setup (model, the model that actually answered, effort, harness and version, how the system prompt was given,
+tools); reports, `compare` and SCOPE.md show it, and `compare` warns when phases were measured on different setups.
 
 **Cost:** a full build with the statistical design below is about 3,000–5,000 model calls (60–80 reserve probes
 answered by four arms, plus the train loop); the train loop alone is about 150–1,000. Before starting, tell the user
@@ -58,7 +62,9 @@ The procedures behind each point are in the Skillpio repo's `procedures/` (01 pr
 `power.mjs`, 04 statistics with `stats.mjs`, 05 arms, 12 reserved answers).
 
 - **Plan first.** Write `skills/<name>/PLAN.md` before any probe is written or any scored run: the arms, the primary
-  measure, the planned comparisons, the sample size and the bar. A change after that is dated in PLAN.md with its reason.
+  measure, the planned comparisons, the sample size, the bar, and the setup every arm runs on (model, effort, harness,
+  how the skill reaches the model, tools). A change after that is dated in PLAN.md with its reason; never compare arms
+  measured on different setups.
 - **Three roles for data.** Build (facts, train probes, everything the skill is made from), develop (debugging; thrown
   away) and reserve (the probes the reported score comes from, once).
 - **The reserve is written blind.** A separate agent or `claude -p` call writes it from `facts.json` only, never seeing

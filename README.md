@@ -27,6 +27,12 @@ The final score comes from a sealed test set that was written blind and is score
 - The `claude` CLI, logged in (`claude auth status`). Skillpio runs the probes through it headless.
 - Other models also work: set `SKILLPIO_TARGET_CMD` to any command that reads a prompt on stdin and prints the answer,
   for example `codex exec -`, `gemini -p` or `ollama run <model>`. See `skillpio/SKILL.md`.
+- Pick the setup the skill will be used with: `SKILLPIO_TARGET` (default `claude-sonnet-5-5`) and
+  `SKILLPIO_TARGET_EFFORT` (low to max, default high), and the same for the grader (`SKILLPIO_ASSESSOR`,
+  `SKILLPIO_ASSESSOR_EFFORT`). Every answer records the full setup, and SCOPE.md reports it, because a skill tested on
+  one model and effort is only measured for that model and effort.
+- Mac or Linux. Windows should work but hasn't been tested yet. On Windows, install Claude Code with its native
+  installer so `claude.exe` is on your PATH, or set `SKILLPIO_CLAUDE_BIN` to the full path of the claude CLI.
 
 ## Install
 
@@ -34,6 +40,12 @@ Copy the `skillpio/` folder into your Claude skills folder:
 
 ```bash
 cp -R skillpio ~/.claude/skills/skillpio
+```
+
+On Windows (PowerShell):
+
+```powershell
+Copy-Item -Recurse skillpio "$env:USERPROFILE\.claude\skills\skillpio"
 ```
 
 Keep `procedures/` somewhere you can find it. The maker points to it for the statistics, and its two scripts run with
