@@ -1,5 +1,8 @@
 # Skillpio
 
+**AI reliability, measured.** Skillpio is an open method and tool for finding what an AI model gets wrong on a topic,
+fixing it, and proving the fix on a sealed test set that is scored once.
+
 Skillpio writes a Claude skill from what the model gets wrong.
 
 A skill works best when it holds only what the model doesn't already know. Skillpio works in that order:
@@ -77,6 +80,12 @@ node skillpio/scripts/skillpio.mjs <command> <skill-name>
 A full build with the default statistical design takes about 3,000–5,000 model calls. The train loop alone takes about
 150–1,000. To roughly halve the cost, use Sonnet as the grader (`SKILLPIO_ASSESSOR=claude-sonnet-5-5`). The grading is
 then less strict.
+
+## Need someone else to believe the result?
+
+Skillpio tells you whether your own result holds up. When a customer, an auditor or a tender panel needs evidence
+about your AI system, [Vipio](https://www.vipio.com.au/) runs this method on it as an outside tester and hands over
+results you can rerun. Skillpio and Vipio are both run by Swashbuck Pty Ltd.
 
 ## Disclaimer
 
